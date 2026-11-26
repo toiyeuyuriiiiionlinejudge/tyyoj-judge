@@ -95,16 +95,16 @@ pub fn execute_sandboxed(
     let io_out_name = safe_local_io_name(&limits.io_output_file);
 
     // Stage File I/O input file and remove any stale output file
-    if let Some(ref fname) = io_in_name {
-        if let Err(e) = fs::write(artifact.work_dir.join(fname), input_data.as_bytes()) {
-            return ExecutionResult {
-                verdict: Verdict::IE,
-                time_taken_ms: 0,
-                memory_taken_kb: 0,
-                stdout: String::new(),
-                stderr: format!("Failed to stage input file '{}': {}", fname, e),
-            };
-        }
+    if let Some(ref fname) = io_in_name
+        && let Err(e) = fs::write(artifact.work_dir.join(fname), input_data.as_bytes())
+    {
+        return ExecutionResult {
+            verdict: Verdict::IE,
+            time_taken_ms: 0,
+            memory_taken_kb: 0,
+            stdout: String::new(),
+            stderr: format!("Failed to stage input file '{}': {}", fname, e),
+        };
     }
     if let Some(ref out_fname) = io_out_name {
         let _ = fs::remove_file(artifact.work_dir.join(out_fname));
@@ -246,16 +246,15 @@ pub fn execute_sandboxed(
         }
 
         // Check File I/O output size growth during run if applicable
-        if let Some(ref out_fname) = io_out_name {
-            if let Ok(meta) = fs::metadata(artifact.work_dir.join(out_fname)) {
-                if meta.len() > output_limit_bytes {
-                    ole_killed = true;
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                    }
-                    break;
-                }
+        if let Some(ref out_fname) = io_out_name
+            && let Ok(meta) = fs::metadata(artifact.work_dir.join(out_fname))
+            && meta.len() > output_limit_bytes
+        {
+            ole_killed = true;
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
+            break;
         }
 
         // Check MLE condition (immediate SIGKILL)

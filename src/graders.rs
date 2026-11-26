@@ -12,15 +12,16 @@ fn parse_float_tolerance(args: &str) -> f64 {
         if v > 0.0 && v < 1.0 {
             return v;
         }
-        if v >= 1.0 && v <= 15.0 && v.fract() == 0.0 {
+        if (1.0..=15.0).contains(&v) && v.fract() == 0.0 {
             return 10f64.powi(-(v as i32));
         }
     }
     for token in trimmed.split(|c: char| c.is_whitespace() || c == '=' || c == ',') {
-        if let Ok(v) = token.parse::<f64>() {
-            if v > 0.0 && v < 1.0 {
-                return v;
-            }
+        if let Ok(v) = token.parse::<f64>()
+            && v > 0.0
+            && v < 1.0
+        {
+            return v;
         }
     }
     1e-6

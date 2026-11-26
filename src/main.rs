@@ -78,19 +78,19 @@ async fn handle_job(mut job: SubmissionJob) -> SubmissionResult {
     // Sync problem runtime config from /var/problems/<code>/init.yml when present
     if job.use_problem_dir {
         let init_path = prob_dir.join("init.yml");
-        if let Ok(yaml_str) = fs::read_to_string(&init_path) {
-            if let Ok(manifest) = ProblemInitManifest::from_yaml(&yaml_str) {
-                job.grader = manifest.grader;
-                job.io_method = manifest.io_method;
-                job.io_input_file = manifest.io_input_file;
-                job.io_output_file = manifest.io_output_file;
-                job.checker = manifest.checker;
-                job.checker_args = manifest.checker_args;
-                job.custom_checker_file = manifest.custom_checker_file;
-                job.output_limit_length = manifest.output_limit_length.map(|v| v.max(1) as u64);
-                job.short_circuit = manifest.short_circuit;
-                job.partial_points = manifest.partial_points;
-            }
+        if let Ok(yaml_str) = fs::read_to_string(&init_path)
+            && let Ok(manifest) = ProblemInitManifest::from_yaml(&yaml_str)
+        {
+            job.grader = manifest.grader;
+            job.io_method = manifest.io_method;
+            job.io_input_file = manifest.io_input_file;
+            job.io_output_file = manifest.io_output_file;
+            job.checker = manifest.checker;
+            job.checker_args = manifest.checker_args;
+            job.custom_checker_file = manifest.custom_checker_file;
+            job.output_limit_length = manifest.output_limit_length.map(|v| v.max(1) as u64);
+            job.short_circuit = manifest.short_circuit;
+            job.partial_points = manifest.partial_points;
         }
     }
 
@@ -399,12 +399,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut known_problems: Vec<String> = vec!["aplusb".into(), "fibonacci".into()];
                 if let Ok(entries) = fs::read_dir(problems_root()) {
                     for entry in entries.flatten() {
-                        if entry.path().is_dir() {
-                            if let Some(name) = entry.file_name().to_str() {
-                                if !known_problems.iter().any(|p| p == name) {
-                                    known_problems.push(name.to_string());
-                                }
-                            }
+                        if entry.path().is_dir()
+                            && let Some(name) = entry.file_name().to_str()
+                            && !known_problems.iter().any(|p| p == name)
+                        {
+                            known_problems.push(name.to_string());
                         }
                     }
                 }
@@ -460,11 +459,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     Ok(BridgeMessage::DispatchJob(job)) => {
                                         let result = handle_job(job).await;
                                         let res_msg = BridgeMessage::JobResult(result);
-                                        if let Ok(pkt) = encode_packet(&res_msg) {
-                                            if let Err(e) = stream.write_all(&pkt).await {
-                                                error!("Failed to send job result: {}", e);
-                                                break;
-                                            }
+                                        if let Ok(pkt) = encode_packet(&res_msg)
+                                            && let Err(e) = stream.write_all(&pkt).await
+                                        {
+                                            error!("Failed to send job result: {}", e);
+                                            break;
                                         }
                                     }
                                     Ok(_) => {}
