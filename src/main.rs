@@ -1,6 +1,10 @@
+//! Standalone TYYOJ judge worker daemon connecting to the backend TCP bridge,
+//! compiling user submissions cleanly, executing test cases in an isolated
+//! Linux resource sandbox, and streaming grading verdicts back over the bridge.
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{error, info, warn};
@@ -9,6 +13,7 @@ use tyyoj_shared::bridge::{
     SubmissionResult, TestCaseResult,
 };
 use tyyoj_shared::problem_manifest::{ProblemInitManifest, DEFAULT_OUTPUT_LIMIT_BYTES};
+use tyyoj_shared::safety::sanitize_relative_path;
 use tyyoj_shared::verdict::Verdict;
 
 mod executors;
@@ -19,27 +24,25 @@ use executors::compile_source;
 use graders::{check_output, compile_custom_checker};
 use sandbox::{execute_sandboxed, ResourceLimits};
 
+/// Resolves the root directory holding mounted problem archives and `init.yml` files.
 fn problems_root() -> PathBuf {
     let raw = std::env::var("TYYOJ_PROBLEMS_DIR").unwrap_or_else(|_| "/var/problems".to_string());
     PathBuf::from(raw)
 }
 
+/// Safely reads a relative test-data file under `problem_dir`, rejecting traversal.
 fn read_problem_rel_file(problem_dir: &Path, rel: &str) -> Result<String, String> {
-    let clean = rel.trim().replace('\\', "/");
-    if clean.is_empty() || clean.starts_with('/') || clean.contains("..") {
+    let clean = sanitize_relative_path(rel).map_err(|e| format!("Unsafe testcase file path: {}", e))?;
+    if clean.is_empty() {
         return Err("Unsafe testcase file path".into());
     }
     let path = problem_dir.join(&clean);
-    for comp in Path::new(&clean).components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return Err("Invalid testcase path component".into());
-        }
-    }
     let bytes = fs::read(&path)
         .map_err(|e| format!("Missing testcase data file '{}': {}", clean, e))?;
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
+/// Assigns severity ordering so the worst non-AC verdict dominates a multi-case run.
 fn verdict_priority(v: Verdict) -> u8 {
     match v {
         Verdict::AC => 0,
@@ -55,6 +58,7 @@ fn verdict_priority(v: Verdict) -> u8 {
     }
 }
 
+/// Combines two test-case verdicts by keeping whichever has higher severity.
 fn merge_verdict(current: Verdict, candidate: Verdict) -> Verdict {
     if verdict_priority(candidate) > verdict_priority(current) {
         candidate
@@ -63,6 +67,7 @@ fn merge_verdict(current: Verdict, candidate: Verdict) -> Verdict {
     }
 }
 
+/// Compiles, executes, checks, and aggregates all test cases for one [`SubmissionJob`].
 async fn handle_job(mut job: SubmissionJob) -> SubmissionResult {
     info!(
         "Judging submission #{} for problem '{}' ({}, io={}, checker={})",
@@ -373,6 +378,8 @@ async fn handle_job(mut job: SubmissionJob) -> SubmissionResult {
     }
 }
 
+/// Connects to the backend bridge, announces locally cached problems, and loops
+/// dispatching incoming grading jobs until shutdown.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();

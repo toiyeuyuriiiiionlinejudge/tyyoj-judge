@@ -1,3 +1,6 @@
+//! Linux child-process sandbox enforcing stack, file-size, heap, wall-time,
+//! stdout-cap, and active `/proc/<pid>/status` peak-memory supervision.
+
 use crate::executors::CompiledArtifact;
 use std::fs;
 use std::io::{Read, Write};
@@ -8,14 +11,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tyyoj_shared::problem_manifest::DEFAULT_OUTPUT_LIMIT_BYTES;
+use tyyoj_shared::safety::sanitize_single_filename;
 use tyyoj_shared::verdict::Verdict;
 
+/// Execution constraints applied when running a compiled submission against a test case.
 #[derive(Debug, Clone)]
 pub struct ResourceLimits {
+    /// Wall-clock time limit in milliseconds.
     pub time_limit_ms: u64,
+    /// Resident memory limit in kibibytes.
     pub memory_limit_kb: u64,
+    /// Maximum captured stdout bytes (or File I/O output bytes) before `OLE`.
     pub output_limit_bytes: u64,
+    /// Optional File I/O input filename materialized in the working directory.
     pub io_input_file: Option<String>,
+    /// Optional File I/O output filename read back after exit.
     pub io_output_file: Option<String>,
 }
 
@@ -31,15 +41,22 @@ impl Default for ResourceLimits {
     }
 }
 
+/// Low-level process outcome produced by [`execute_sandboxed`] prior to output checking.
 #[derive(Debug)]
 pub struct ExecutionResult {
+    /// Raw execution status (`AC` if process exited cleanly within limits, else `TLE`/`MLE`/`OLE`/`RTE`/`WA`/`IE`).
     pub verdict: Verdict,
+    /// Elapsed wall-clock runtime in milliseconds.
     pub time_taken_ms: u64,
+    /// Peak observed memory footprint in kibibytes (`VmHWM`/`VmPeak`/`ru_maxrss`).
     pub memory_taken_kb: u64,
+    /// Captured standard output (or File I/O output file contents).
     pub stdout: String,
+    /// Captured standard error or sandbox termination diagnostic.
     pub stderr: String,
 }
 
+/// Samples current RSS high-water mark (`VmHWM`) and virtual peak (`VmPeak`) from `/proc`.
 fn sample_proc_memory(pid: u32) -> (u64, u64) {
     let status_path = format!("/proc/{}/status", pid);
     let mut vm_hwm = 0u64;
@@ -63,13 +80,23 @@ fn sample_proc_memory(pid: u32) -> (u64, u64) {
     (vm_hwm, vm_peak)
 }
 
+/// Validates an optional File I/O name as a single safe filename inside `work_dir`.
 fn safe_local_io_name(raw: &Option<String>) -> Option<String> {
     raw.as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains(".."))
-        .map(|s| s.to_string())
+        .and_then(|s| sanitize_single_filename(s, 128, false).ok())
 }
 
+/// Runs a compiled submission artifact under kernel `rlimit` bounds and active
+/// memory/output/time supervision for a single test case.
+///
+/// # Arguments
+/// * `artifact` - Compiled executable or interpreter invocation descriptor.
+/// * `input_data` - Test input fed via stdin or staged into `io_input_file`.
+/// * `limits` - Time, memory, output cap, and File I/O parameters.
+///
+/// # Returns
+/// [`ExecutionResult`] containing measured runtime, peak memory, captured output,
+/// and initial process-level verdict.
 pub fn execute_sandboxed(
     artifact: &CompiledArtifact,
     input_data: &str,
@@ -123,24 +150,26 @@ pub fn execute_sandboxed(
         output_limit_bytes
     };
 
-    // Configure kernel resource limits in pre_exec
+    // Configure kernel resource limits in the child before exec
+    // SAFETY: Called post-fork in the child process; executes only async-signal-safe
+    // POSIX `setrlimit` and `setpgid` calls on initialized stack-local structs.
     unsafe {
         cmd.pre_exec(move || {
-            // 1. Stack size limit: 66,060,288 bytes (63 MiB)
+            // Stack size limit: 63 MiB (66,060,288 bytes) to match compiler stack flags
             let stack_limit = libc::rlimit {
                 rlim_cur: 66060288,
                 rlim_max: 66060288,
             };
             libc::setrlimit(libc::RLIMIT_STACK, &stack_limit);
 
-            // 2. File output size limit (RLIMIT_FSIZE) for File I/O OLE enforcement
+            // File output size limit (RLIMIT_FSIZE) for File I/O OLE enforcement
             let fsize_limit = libc::rlimit {
                 rlim_cur: fsize_limit_bytes,
                 rlim_max: fsize_limit_bytes,
             };
             libc::setrlimit(libc::RLIMIT_FSIZE, &fsize_limit);
 
-            // 3. Address space limit (for compiled binaries, add cushion for dynamic linker)
+            // Address space limit (add 16 MiB cushion for dynamic/static runtime setup)
             if !is_interpreted {
                 let as_bytes = (memory_limit_kb + 16384) * 1024;
                 let as_limit = libc::rlimit {
@@ -151,7 +180,7 @@ pub fn execute_sandboxed(
                 libc::setrlimit(libc::RLIMIT_DATA, &as_limit);
             }
 
-            // Put child into new process group for clean signaling
+            // Isolate child in its own process group so signals do not leak to the judge
             libc::setpgid(0, 0);
 
             Ok(())
@@ -173,7 +202,7 @@ pub fn execute_sandboxed(
 
     let pid = child.id();
 
-    // Non-blocking drain threads prevent pipe buffer deadlocks and enforce stdout output_limit_length
+    // Non-blocking drain threads prevent pipe deadlocks and enforce stdout limits
     let ole_flag = Arc::new(AtomicBool::new(false));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -192,6 +221,7 @@ pub fn execute_sandboxed(
                     let take = max_out_usize.saturating_sub(buf.len());
                     buf.extend_from_slice(&chunk[..take]);
                     ole_flag_stdout.store(true, Ordering::Relaxed);
+                    // SAFETY: `pid` identifies our spawned child process not yet reaped.
                     unsafe {
                         libc::kill(pid as libc::pid_t, libc::SIGKILL);
                     }
@@ -211,7 +241,6 @@ pub fn execute_sandboxed(
         buf
     });
 
-    // Write input data to stdin and close pipe immediately
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input_data.as_bytes());
     }
@@ -222,6 +251,7 @@ pub fn execute_sandboxed(
     let mut ole_killed = false;
     let mut child_reaped = false;
     let mut status: libc::c_int = 0;
+    // SAFETY: `libc::rusage` is a C POD struct whose all-zero bit pattern is valid before `wait4`.
     let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
 
     let check_interval = Duration::from_millis(5);
@@ -239,26 +269,27 @@ pub fn execute_sandboxed(
 
         if ole_flag.load(Ordering::Relaxed) {
             ole_killed = true;
+            // SAFETY: `pid` identifies the active sandbox child prior to reaping.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
             break;
         }
 
-        // Check File I/O output size growth during run if applicable
         if let Some(ref out_fname) = io_out_name
             && let Ok(meta) = fs::metadata(artifact.work_dir.join(out_fname))
             && meta.len() > output_limit_bytes
         {
             ole_killed = true;
+            // SAFETY: `pid` identifies the active sandbox child prior to reaping.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
             break;
         }
 
-        // Check MLE condition (immediate SIGKILL)
         if peak_memory_kb > effective_limit_kb {
+            // SAFETY: `pid` identifies the active sandbox child exceeding memory cap.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
@@ -266,7 +297,7 @@ pub fn execute_sandboxed(
             break;
         }
 
-        // Check if child has exited using wait4 with WNOHANG
+        // SAFETY: `pid` is our spawned child and `status`/`rusage` are valid writable stack pointers.
         let wres = unsafe { libc::wait4(pid as libc::pid_t, &mut status, libc::WNOHANG, &mut rusage) };
         if wres == (pid as libc::pid_t) {
             child_reaped = true;
@@ -275,8 +306,8 @@ pub fn execute_sandboxed(
             break;
         }
 
-        // Check TLE condition
         if start.elapsed().as_millis() as u64 > time_limit_ms {
+            // SAFETY: `pid` identifies the active sandbox child exceeding wall-clock limit.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
@@ -290,6 +321,7 @@ pub fn execute_sandboxed(
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     if !child_reaped {
+        // SAFETY: Reap terminated child synchronously using valid mutable `status` and `rusage` pointers.
         let wres = unsafe { libc::wait4(pid as libc::pid_t, &mut status, 0, &mut rusage) };
         if wres > 0 {
             let child_maxrss = rusage.ru_maxrss as u64;

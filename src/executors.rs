@@ -1,14 +1,69 @@
+//! Language compilation and runtime invocation builders for the TYYOJ judge
+//! daemon (`CPP14`/`20`/`23`, `C11`, `PAS`/`PP`, `PY3`, `JAVA21`).
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Compiled binary or interpreter command ready for sandbox execution.
 pub struct CompiledArtifact {
+    /// Path or binary name executed inside [`Self::work_dir`].
     pub executable: String,
+    /// Fixed positional arguments passed before execution.
     pub args: Vec<String>,
+    /// Isolated temporary directory holding source, binaries, and File I/O files.
     pub work_dir: PathBuf,
+    /// `true` for VM/interpreted languages requiring an extra RSS/address-space cushion.
     pub is_interpreted: bool,
 }
 
+/// Compiles Free Pascal sources (`.pas` or `.pp`) with uniform TYYOJ judge flags.
+fn compile_fpc(
+    src_filename: &str,
+    source_code: &str,
+    work_dir: &Path,
+) -> Result<CompiledArtifact, String> {
+    let src_file = work_dir.join(src_filename);
+    let out_file = work_dir.join("solution.bin");
+    fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
+
+    let output = Command::new("fpc")
+        .arg("-O2")
+        .arg("-XS")
+        .arg("-Sg")
+        .arg("-Cs66060288")
+        .arg(&src_file)
+        .arg(format!("-o{}", out_file.to_string_lossy()))
+        .output()
+        .map_err(|e| format!("fpc execution error: {}", e))?;
+
+    if output.status.success() && out_file.exists() {
+        Ok(CompiledArtifact {
+            executable: out_file.to_string_lossy().to_string(),
+            args: Vec::new(),
+            work_dir: work_dir.to_path_buf(),
+            is_interpreted: false,
+        })
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        Err(format!("{}\n{}", stdout, stderr).trim().to_string())
+    }
+}
+
+/// Compiles or syntax-checks submission source code into a runnable [`CompiledArtifact`].
+///
+/// # Arguments
+/// * `language` - Language identifier (`CPP14`, `C11`, `PAS`, `PP`, `PY3`, `JAVA`, etc.).
+/// * `source_code` - Submitted UTF-8 source text.
+/// * `work_dir` - Per-submission staging directory.
+/// * `memory_limit_kb` - Problem memory cap used to size the JVM `-Xmx` heap flag.
+///
+/// # Returns
+/// [`CompiledArtifact`] prepared for execution in [`crate::sandbox::execute_sandboxed`].
+///
+/// # Errors
+/// Returns compiler diagnostics suitable for persisting as a `CE` message.
 pub fn compile_source(
     language: &str,
     source_code: &str,
@@ -92,67 +147,9 @@ pub fn compile_source(
             }
         }
 
-        // 3. PAS (Free Pascal .pas)
-        "PAS" => {
-            let src_file = work_dir.join("solution.pas");
-            let out_file = work_dir.join("solution.bin");
-            fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
-
-            // Exact flags: -O2 -XS -Sg -Cs66060288
-            let output = Command::new("fpc")
-                .arg("-O2")
-                .arg("-XS")
-                .arg("-Sg")
-                .arg("-Cs66060288")
-                .arg(&src_file)
-                .arg(format!("-o{}", out_file.to_string_lossy()))
-                .output()
-                .map_err(|e| format!("fpc execution error: {}", e))?;
-
-            if output.status.success() && out_file.exists() {
-                Ok(CompiledArtifact {
-                    executable: out_file.to_string_lossy().to_string(),
-                    args: Vec::new(),
-                    work_dir: work_dir.to_path_buf(),
-                    is_interpreted: false,
-                })
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                Err(format!("{}\n{}", stdout, stderr).trim().to_string())
-            }
-        }
-
-        // 4. PP (Free Pascal .pp)
-        "PP" => {
-            let src_file = work_dir.join("solution.pp");
-            let out_file = work_dir.join("solution.bin");
-            fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
-
-            // Exact flags: -O2 -XS -Sg -Cs66060288
-            let output = Command::new("fpc")
-                .arg("-O2")
-                .arg("-XS")
-                .arg("-Sg")
-                .arg("-Cs66060288")
-                .arg(&src_file)
-                .arg(format!("-o{}", out_file.to_string_lossy()))
-                .output()
-                .map_err(|e| format!("fpc execution error: {}", e))?;
-
-            if output.status.success() && out_file.exists() {
-                Ok(CompiledArtifact {
-                    executable: out_file.to_string_lossy().to_string(),
-                    args: Vec::new(),
-                    work_dir: work_dir.to_path_buf(),
-                    is_interpreted: false,
-                })
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                Err(format!("{}\n{}", stdout, stderr).trim().to_string())
-            }
-        }
+        // 3 & 4. Free Pascal (.pas / .pp)
+        "PAS" => compile_fpc("solution.pas", source_code, work_dir),
+        "PP" => compile_fpc("solution.pp", source_code, work_dir),
 
         // 5. PY3 (Python 3)
         "PY3" | "PYTHON" | "PYTHON3" | "PYPY3" => {

@@ -1,8 +1,14 @@
+//! Output verification checkers (`standard`, `identical`, `floats*`, and
+//! compiled custom C++/Pascal Testlib/Themis checkers) for the TYYOJ judge.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tyyoj_shared::safety::sanitize_relative_path;
 use tyyoj_shared::verdict::Verdict;
 
+/// Extracts a positive floating-point epsilon tolerance from `checker_args`
+/// (defaulting to `1e-6`).
 fn parse_float_tolerance(args: &str) -> f64 {
     let trimmed = args.trim();
     if trimmed.is_empty() {
@@ -27,6 +33,7 @@ fn parse_float_tolerance(args: &str) -> f64 {
     1e-6
 }
 
+/// Token-wise floating-point comparator supporting absolute, relative, and hybrid tolerances.
 fn check_floats(user_output: &str, expected_output: &str, mode: &str, eps: f64) -> Verdict {
     let user_tokens: Vec<&str> = user_output.split_whitespace().collect();
     let expected_tokens: Vec<&str> = expected_output.split_whitespace().collect();
@@ -62,16 +69,29 @@ fn check_floats(user_output: &str, expected_output: &str, mode: &str, eps: f64) 
     Verdict::AC
 }
 
+/// Compiles a problem-supplied custom checker source file (C++ or Free Pascal)
+/// once per submission job after validating its relative path against traversal.
+///
+/// # Arguments
+/// * `problem_dir` - Root directory for the problem's test data and headers (e.g., `testlib.h`).
+/// * `checker_rel` - Relative path to the checker source file under `problem_dir`.
+/// * `work_dir` - Temporary submission workspace where `tyyoj_checker.bin` is placed.
+///
+/// # Returns
+/// `Ok(Some(path))` if compiled successfully, or `Ok(None)` when no valid checker file exists.
+///
+/// # Errors
+/// Returns compiler stderr if invoking `g++` or `fpc` fails.
 pub fn compile_custom_checker(
     problem_dir: &Path,
     checker_rel: &str,
     work_dir: &Path,
 ) -> Result<Option<PathBuf>, String> {
-    let clean_rel = checker_rel.trim();
-    if clean_rel.is_empty() || clean_rel.contains("..") {
-        return Ok(None);
-    }
-    let src_path = problem_dir.join(clean_rel);
+    let clean_rel = match sanitize_relative_path(checker_rel.trim()) {
+        Ok(rel) if !rel.is_empty() => rel,
+        _ => return Ok(None),
+    };
+    let src_path = problem_dir.join(&clean_rel);
     if !src_path.exists() {
         return Ok(None);
     }
@@ -107,6 +127,8 @@ pub fn compile_custom_checker(
     }
 }
 
+/// Evaluates a contestant's output against expected data using the configured
+/// checker mode (`standard`, `identical`, `floats*`, or custom binary).
 pub fn check_output(
     checker: &str,
     checker_args: &str,
@@ -161,6 +183,7 @@ pub fn check_output(
     }
 }
 
+/// Compares outputs token-by-token, ignoring trailing spaces and blank lines.
 pub fn check_standard(user_output: &str, expected_output: &str) -> Verdict {
     let clean_user: Vec<&str> = user_output.split_whitespace().collect();
     let clean_expected: Vec<&str> = expected_output.split_whitespace().collect();
