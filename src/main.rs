@@ -378,18 +378,62 @@ async fn handle_job(mut job: SubmissionJob) -> SubmissionResult {
     }
 }
 
+/// Resolves normalized runtime environment name from `TYYOJ_ENV` or `TYYOJ_ENVIRONMENT`.
+fn current_runtime_env() -> String {
+    let raw = std::env::var("TYYOJ_ENV")
+        .or_else(|_| std::env::var("TYYOJ_ENVIRONMENT"))
+        .unwrap_or_else(|_| "development".into());
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "production" | "prod" => "production".into(),
+        "test" | "testing" => "test".into(),
+        _ => "development".into(),
+    }
+}
+
+/// Resolves the bridge authentication key from `TYYOJ_BRIDGE_AUTH_KEY` or `BRIDGE_HMAC_SECRET`,
+/// refusing empty, default, or placeholder secrets when running in `production`.
+fn resolve_bridge_auth_key(
+    is_prod: bool,
+    primary: Option<&str>,
+    fallback: Option<&str>,
+) -> Result<String, String> {
+    let resolved = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()));
+
+    if is_prod {
+        let Some(key) = resolved else {
+            return Err("Refusing to start tyyoj-judge in production without TYYOJ_BRIDGE_AUTH_KEY or BRIDGE_HMAC_SECRET".into());
+        };
+        if matches!(key, "tyyoj-default-key" | "judge-secret-key-tyyoj")
+            || key.contains("CHANGE_ME")
+            || key.contains("REPLACE_WITH")
+        {
+            return Err("Refusing to start tyyoj-judge in production with a default or placeholder bridge auth key".into());
+        }
+        return Ok(key.to_string());
+    }
+
+    Ok(resolved.unwrap_or("tyyoj-default-key").to_string())
+}
+
 /// Connects to the backend bridge, announces locally cached problems, and loops
 /// dispatching incoming grading jobs until shutdown.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
+    let runtime_env = current_runtime_env();
+    let is_prod = runtime_env == "production";
     let bridge_host = std::env::var("TYYOJ_BRIDGE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let bridge_port = std::env::var("TYYOJ_BRIDGE_PORT").unwrap_or_else(|_| "9999".into());
     let bridge_addr = format!("{}:{}", bridge_host, bridge_port);
     let judge_name = std::env::var("TYYOJ_JUDGE_NAME").unwrap_or_else(|_| "tyyoj-judge-1".into());
+    let primary_key = std::env::var("TYYOJ_BRIDGE_AUTH_KEY").ok();
+    let fallback_key = std::env::var("BRIDGE_HMAC_SECRET").ok();
     let judge_key =
-        std::env::var("TYYOJ_BRIDGE_AUTH_KEY").unwrap_or_else(|_| "tyyoj-default-key".into());
+        resolve_bridge_auth_key(is_prod, primary_key.as_deref(), fallback_key.as_deref())?;
 
     info!(
         "Starting TYYOJ Judge Daemon [{}] connecting to {} (problems_dir={})",
@@ -492,5 +536,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_key_validation_blocks_defaults_in_production() {
+        assert!(resolve_bridge_auth_key(true, None, None).is_err());
+        assert!(resolve_bridge_auth_key(true, Some(""), None).is_err());
+        assert!(resolve_bridge_auth_key(true, Some("tyyoj-default-key"), None).is_err());
+        assert!(resolve_bridge_auth_key(true, Some("judge-secret-key-tyyoj"), None).is_err());
+        assert!(resolve_bridge_auth_key(true, Some("CHANGE_ME_key"), None).is_err());
+        assert_eq!(
+            resolve_bridge_auth_key(true, None, Some("prod-hmac-secret")).unwrap(),
+            "prod-hmac-secret"
+        );
+        assert_eq!(
+            resolve_bridge_auth_key(false, None, None).unwrap(),
+            "tyyoj-default-key"
+        );
     }
 }
