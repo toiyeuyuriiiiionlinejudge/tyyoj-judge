@@ -27,6 +27,10 @@ pub struct ResourceLimits {
     pub io_input_file: Option<String>,
     /// Optional File I/O output filename read back after exit.
     pub io_output_file: Option<String>,
+    /// Attempt best-effort user+network namespace unshare (`CLONE_NEWUSER | CLONE_NEWNET`).
+    pub unshare_network: bool,
+    /// Preserve raw stdout/stderr without `.trim()` (used by Live IDE runner).
+    pub preserve_raw_output: bool,
 }
 
 impl Default for ResourceLimits {
@@ -37,6 +41,8 @@ impl Default for ResourceLimits {
             output_limit_bytes: DEFAULT_OUTPUT_LIMIT_BYTES,
             io_input_file: None,
             io_output_file: None,
+            unshare_network: false,
+            preserve_raw_output: false,
         }
     }
 }
@@ -50,10 +56,23 @@ pub struct ExecutionResult {
     pub time_taken_ms: u64,
     /// Peak observed memory footprint in kibibytes (`VmHWM`/`VmPeak`/`ru_maxrss`).
     pub memory_taken_kb: u64,
+    /// Process exit status (`-1` when signaled or killed by sandbox).
+    #[allow(dead_code)]
+    pub exit_code: i32,
     /// Captured standard output (or File I/O output file contents).
     pub stdout: String,
     /// Captured standard error or sandbox termination diagnostic.
     pub stderr: String,
+}
+
+fn terminate_process_tree(pid: u32) {
+    let pgid = -(pid as libc::pid_t);
+    // SAFETY: `pid` identifies a spawned child placed in its own process group (`setpgid(0, 0)`).
+    unsafe {
+        if libc::kill(pgid, libc::SIGKILL) != 0 {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
 }
 
 /// Samples current RSS high-water mark (`VmHWM`) and virtual peak (`VmPeak`) from `/proc`.
@@ -129,6 +148,7 @@ pub fn execute_sandboxed(
             verdict: Verdict::IE,
             time_taken_ms: 0,
             memory_taken_kb: 0,
+            exit_code: -1,
             stdout: String::new(),
             stderr: format!("Failed to stage input file '{}': {}", fname, e),
         };
@@ -145,16 +165,22 @@ pub fn execute_sandboxed(
         .stderr(Stdio::piped());
 
     let fsize_limit_bytes = if is_interpreted {
-        output_limit_bytes.max(1024 * 1024)
+        output_limit_bytes.max(2 * 1024 * 1024)
     } else {
         output_limit_bytes
     };
+    let unshare_net = limits.unshare_network;
+    let preserve_raw = limits.preserve_raw_output;
 
     // Configure kernel resource limits in the child before exec
     // SAFETY: Called post-fork in the child process; executes only async-signal-safe
-    // POSIX `setrlimit` and `setpgid` calls on initialized stack-local structs.
+    // POSIX `setrlimit`, `setpgid`, and optional `unshare` calls on initialized stack structs.
     unsafe {
         cmd.pre_exec(move || {
+            if unshare_net {
+                let _ = libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET);
+            }
+
             // Stack size limit: 63 MiB (66,060,288 bytes) to match compiler stack flags
             let stack_limit = libc::rlimit {
                 rlim_cur: 66060288,
@@ -194,6 +220,7 @@ pub fn execute_sandboxed(
                 verdict: Verdict::IE,
                 time_taken_ms: 0,
                 memory_taken_kb: 0,
+                exit_code: -1,
                 stdout: String::new(),
                 stderr: format!("Failed to spawn sandboxed process: {}", e),
             };
@@ -221,10 +248,7 @@ pub fn execute_sandboxed(
                     let take = max_out_usize.saturating_sub(buf.len());
                     buf.extend_from_slice(&chunk[..take]);
                     ole_flag_stdout.store(true, Ordering::Relaxed);
-                    // SAFETY: `pid` identifies our spawned child process not yet reaped.
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                    }
+                    terminate_process_tree(pid);
                     break;
                 }
                 buf.extend_from_slice(&chunk[..n]);
@@ -233,10 +257,11 @@ pub fn execute_sandboxed(
         buf
     });
 
+    let stderr_cap = if preserve_raw { max_out_usize.min(1024 * 1024) as u64 } else { 65536 };
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut reader) = stderr_pipe {
-            let _ = (&mut reader).take(65536).read_to_end(&mut buf);
+            let _ = (&mut reader).take(stderr_cap).read_to_end(&mut buf);
         }
         buf
     });
@@ -269,10 +294,7 @@ pub fn execute_sandboxed(
 
         if ole_flag.load(Ordering::Relaxed) {
             ole_killed = true;
-            // SAFETY: `pid` identifies the active sandbox child prior to reaping.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
+            terminate_process_tree(pid);
             break;
         }
 
@@ -281,18 +303,12 @@ pub fn execute_sandboxed(
             && meta.len() > output_limit_bytes
         {
             ole_killed = true;
-            // SAFETY: `pid` identifies the active sandbox child prior to reaping.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
+            terminate_process_tree(pid);
             break;
         }
 
         if peak_memory_kb > effective_limit_kb {
-            // SAFETY: `pid` identifies the active sandbox child exceeding memory cap.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
+            terminate_process_tree(pid);
             mle_killed = true;
             break;
         }
@@ -307,10 +323,7 @@ pub fn execute_sandboxed(
         }
 
         if start.elapsed().as_millis() as u64 > time_limit_ms {
-            // SAFETY: `pid` identifies the active sandbox child exceeding wall-clock limit.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
+            terminate_process_tree(pid);
             tle_killed = true;
             break;
         }
@@ -337,7 +350,12 @@ pub fn execute_sandboxed(
             verdict: Verdict::OLE,
             time_taken_ms: elapsed_ms.min(time_limit_ms),
             memory_taken_kb: peak_memory_kb.max(1024),
-            stdout: String::new(),
+            exit_code: 137,
+            stdout: if preserve_raw {
+                String::from_utf8_lossy(&stdout_vec).to_string()
+            } else {
+                String::new()
+            },
             stderr: format!(
                 "Output Limit Exceeded: Output exceeded {} bytes",
                 output_limit_bytes
@@ -350,6 +368,7 @@ pub fn execute_sandboxed(
             verdict: Verdict::MLE,
             time_taken_ms: elapsed_ms.min(time_limit_ms),
             memory_taken_kb: peak_memory_kb.max(memory_limit_kb + 1024),
+            exit_code: 137,
             stdout: String::new(),
             stderr: "Memory Limit Exceeded: Process terminated by kernel memory supervisor".into(),
         };
@@ -360,19 +379,29 @@ pub fn execute_sandboxed(
             verdict: Verdict::TLE,
             time_taken_ms: time_limit_ms,
             memory_taken_kb: peak_memory_kb.max(1024),
+            exit_code: 124,
             stdout: String::new(),
             stderr: "Time Limit Exceeded".into(),
         };
     }
 
-    let stdout_str = String::from_utf8_lossy(&stdout_vec).trim().to_string();
-    let stderr_str = String::from_utf8_lossy(&stderr_vec).trim().to_string();
+    let stdout_str = if preserve_raw {
+        String::from_utf8_lossy(&stdout_vec).to_string()
+    } else {
+        String::from_utf8_lossy(&stdout_vec).trim().to_string()
+    };
+    let stderr_str = if preserve_raw {
+        String::from_utf8_lossy(&stderr_vec).to_string()
+    } else {
+        String::from_utf8_lossy(&stderr_vec).trim().to_string()
+    };
 
     if peak_memory_kb > effective_limit_kb {
         return ExecutionResult {
             verdict: Verdict::MLE,
             time_taken_ms: elapsed_ms,
             memory_taken_kb: peak_memory_kb,
+            exit_code: 137,
             stdout: stdout_str,
             stderr: "Memory Limit Exceeded".into(),
         };
@@ -381,6 +410,8 @@ pub fn execute_sandboxed(
     let exited_normally = libc::WIFEXITED(status);
     let exit_code = if exited_normally {
         libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
     } else {
         -1
     };
@@ -396,6 +427,7 @@ pub fn execute_sandboxed(
             verdict: Verdict::OLE,
             time_taken_ms: elapsed_ms,
             memory_taken_kb: peak_memory_kb.max(1024),
+            exit_code,
             stdout: String::new(),
             stderr: format!(
                 "Output Limit Exceeded (SIGXFSZ): Exceeded {} bytes",
@@ -414,6 +446,7 @@ pub fn execute_sandboxed(
                 verdict: Verdict::MLE,
                 time_taken_ms: elapsed_ms,
                 memory_taken_kb: peak_memory_kb.max(memory_limit_kb + 1024),
+                exit_code,
                 stdout: stdout_str,
                 stderr: stderr_str,
             };
@@ -422,6 +455,7 @@ pub fn execute_sandboxed(
             verdict: Verdict::RTE,
             time_taken_ms: elapsed_ms,
             memory_taken_kb: peak_memory_kb.max(1024),
+            exit_code,
             stdout: stdout_str,
             stderr: stderr_str,
         };
@@ -436,6 +470,7 @@ pub fn execute_sandboxed(
                 verdict: Verdict::MLE,
                 time_taken_ms: elapsed_ms,
                 memory_taken_kb: peak_memory_kb.max(memory_limit_kb + 1024),
+                exit_code,
                 stdout: stdout_str,
                 stderr: stderr_str,
             };
@@ -445,6 +480,7 @@ pub fn execute_sandboxed(
             verdict: Verdict::RTE,
             time_taken_ms: elapsed_ms,
             memory_taken_kb: peak_memory_kb.max(1024),
+            exit_code,
             stdout: stdout_str,
             stderr: stderr_str,
         };
@@ -458,6 +494,7 @@ pub fn execute_sandboxed(
                 verdict: Verdict::WA,
                 time_taken_ms: elapsed_ms,
                 memory_taken_kb: peak_memory_kb.max(1024),
+                exit_code: 0,
                 stdout: String::new(),
                 stderr: format!("Expected output file '{}' was not created", out_fname),
             };
@@ -468,6 +505,7 @@ pub fn execute_sandboxed(
                     verdict: Verdict::OLE,
                     time_taken_ms: elapsed_ms,
                     memory_taken_kb: peak_memory_kb.max(1024),
+                    exit_code: 0,
                     stdout: String::new(),
                     stderr: format!(
                         "Output file '{}' ({} bytes) exceeded limit of {} bytes",
@@ -485,6 +523,7 @@ pub fn execute_sandboxed(
             verdict: Verdict::AC,
             time_taken_ms: elapsed_ms,
             memory_taken_kb: peak_memory_kb.max(1024),
+            exit_code: 0,
             stdout: file_stdout,
             stderr: stderr_str,
         };
@@ -494,6 +533,7 @@ pub fn execute_sandboxed(
         verdict: Verdict::AC,
         time_taken_ms: elapsed_ms,
         memory_taken_kb: peak_memory_kb.max(1024),
+        exit_code: 0,
         stdout: stdout_str,
         stderr: stderr_str,
     }

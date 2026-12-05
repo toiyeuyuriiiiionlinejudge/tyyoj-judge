@@ -23,7 +23,7 @@ mod executors;
 mod graders;
 mod sandbox;
 
-use executors::compile_source;
+use executors::{compile_source_detailed, CompileFailure};
 use graders::{check_output_detailed, compile_custom_checker};
 use sandbox::{execute_sandboxed, ResourceLimits};
 
@@ -183,7 +183,7 @@ async fn handle_job_with_progress(
     );
 
     // 1. Compile user source code
-    let artifact = match compile_source(
+    let artifact = match compile_source_detailed(
         &job.language,
         &job.source_code,
         &work_dir,
@@ -200,8 +200,17 @@ async fn handle_job_with_progress(
             );
             art
         }
-        Err(compile_err) => {
-            info!("Submission #{}: Compilation failed (CE)", job.submission_id);
+        Err(failure) => {
+            let (verdict_str, compile_err) = match failure {
+                CompileFailure::CompileError(msg) => {
+                    info!("Submission #{}: Compilation failed (CE)", job.submission_id);
+                    ("CE", msg)
+                }
+                CompileFailure::InternalError(msg) => {
+                    error!("Submission #{}: Compiler toolchain/workspace error (IE): {}", job.submission_id, msg);
+                    ("IE", msg)
+                }
+            };
             emit_progress(
                 &progress_tx,
                 BridgeMessage::CompileMessage {
@@ -214,7 +223,7 @@ async fn handle_job_with_progress(
                 &progress_tx,
                 BridgeMessage::GradingEnd {
                     submission_id: sub_id_i64,
-                    verdict: "CE".to_string(),
+                    verdict: verdict_str.to_string(),
                     points: 0.0,
                     max_points: case_total,
                     case_total,
@@ -228,7 +237,7 @@ async fn handle_job_with_progress(
             let _ = fs::remove_dir_all(&work_dir);
             return SubmissionResult {
                 submission_id: job.submission_id,
-                verdict: "CE".to_string(),
+                verdict: verdict_str.to_string(),
                 points: 0.0,
                 time_taken_ms: 0,
                 memory_taken_kb: 0,
@@ -297,6 +306,7 @@ async fn handle_job_with_progress(
         } else {
             None
         },
+        ..ResourceLimits::default()
     };
 
     // Count cases per batch so passing batches distribute batch_points cleanly

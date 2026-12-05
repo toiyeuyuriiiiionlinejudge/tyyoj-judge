@@ -17,15 +17,41 @@ pub struct CompiledArtifact {
     pub is_interpreted: bool,
 }
 
+/// Distinguishes user syntax/compile failures (`CompileError` -> `CE`) from
+/// host/toolchain failures (`InternalError` -> `IE`).
+#[derive(Debug, Clone)]
+pub enum CompileFailure {
+    CompileError(String),
+    InternalError(String),
+}
+
+/// Detects whether Java source declares `Main` or falls back to `Solution`.
+fn detect_java_class_name(source_code: &str) -> &'static str {
+    for line in source_code.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') {
+            continue;
+        }
+        if trimmed.contains("public class Main")
+            || trimmed.starts_with("class Main")
+            || trimmed.contains(" class Main ")
+            || trimmed.contains(" class Main{")
+        {
+            return "Main";
+        }
+    }
+    "Solution"
+}
+
 /// Compiles Free Pascal sources (`.pas` or `.pp`) with uniform TYYOJ judge flags.
 fn compile_fpc(
     src_filename: &str,
     source_code: &str,
     work_dir: &Path,
-) -> Result<CompiledArtifact, String> {
+) -> Result<CompiledArtifact, CompileFailure> {
     let src_file = work_dir.join(src_filename);
     let out_file = work_dir.join("solution.bin");
-    fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
+    fs::write(&src_file, source_code).map_err(|e| CompileFailure::InternalError(e.to_string()))?;
 
     let output = Command::new("fpc")
         .arg("-O2")
@@ -35,7 +61,7 @@ fn compile_fpc(
         .arg(&src_file)
         .arg(format!("-o{}", out_file.to_string_lossy()))
         .output()
-        .map_err(|e| format!("fpc execution error: {}", e))?;
+        .map_err(|e| CompileFailure::InternalError(format!("fpc execution error: {}", e)))?;
 
     if output.status.success() && out_file.exists() {
         Ok(CompiledArtifact {
@@ -47,42 +73,33 @@ fn compile_fpc(
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        Err(format!("{}\n{}", stdout, stderr).trim().to_string())
+        Err(CompileFailure::CompileError(
+            format!("{}\n{}", stdout, stderr).trim().to_string(),
+        ))
     }
 }
 
-/// Compiles or syntax-checks submission source code into a runnable [`CompiledArtifact`].
-///
-/// # Arguments
-/// * `language` - Language identifier (`CPP14`, `C11`, `PAS`, `PP`, `PY3`, `JAVA`, etc.).
-/// * `source_code` - Submitted UTF-8 source text.
-/// * `work_dir` - Per-submission staging directory.
-/// * `memory_limit_kb` - Problem memory cap used to size the JVM `-Xmx` heap flag.
-///
-/// # Returns
-/// [`CompiledArtifact`] prepared for execution in [`crate::sandbox::execute_sandboxed`].
-///
-/// # Errors
-/// Returns compiler diagnostics suitable for persisting as a `CE` message.
-pub fn compile_source(
+/// Compiles source code and classifies toolchain/OS errors separately from syntax `CE`.
+pub fn compile_source_detailed(
     language: &str,
     source_code: &str,
     work_dir: &Path,
     memory_limit_kb: u64,
-) -> Result<CompiledArtifact, String> {
+) -> Result<CompiledArtifact, CompileFailure> {
     let lang = language.to_uppercase();
     match lang.as_str() {
-        // 1. CPP14 (C++14)
-        "CPP14" | "CPP" | "CPP20" | "CPP23" | "C++" => {
+        // 1. CPP (C++14/17/20/23)
+        "CPP14" | "CPP17" | "CPP" | "CPP20" | "CPP23" | "C++" => {
             let src_file = work_dir.join("solution.cpp");
             let out_file = work_dir.join("solution.bin");
-            fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
+            fs::write(&src_file, source_code)
+                .map_err(|e| CompileFailure::InternalError(e.to_string()))?;
 
-            // Configured flags: -std=c++14 -pipe -O2 -s -static -lm -x c++ -Wl,--stack,66060288
-            // On Linux ELF, strip -Wl,--stack,66060288 because GNU ld does not accept PE stack option
             let mut cmd = Command::new("g++");
             if lang == "CPP14" || lang == "CPP" || lang == "C++" {
                 cmd.arg("-std=c++14");
+            } else if lang == "CPP17" {
+                cmd.arg("-std=c++17");
             } else if lang == "CPP20" {
                 cmd.arg("-std=c++20");
             } else {
@@ -98,7 +115,9 @@ pub fn compile_source(
                 .arg("-o")
                 .arg(&out_file);
 
-            let output = cmd.output().map_err(|e| format!("g++ execution error: {}", e))?;
+            let output = cmd
+                .output()
+                .map_err(|e| CompileFailure::InternalError(format!("g++ execution error: {}", e)))?;
 
             if output.status.success() {
                 Ok(CompiledArtifact {
@@ -109,7 +128,11 @@ pub fn compile_source(
                 })
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                Err(if stderr.is_empty() { "Compilation failed".into() } else { stderr })
+                Err(CompileFailure::CompileError(if stderr.is_empty() {
+                    "Compilation failed".into()
+                } else {
+                    stderr
+                }))
             }
         }
 
@@ -117,10 +140,9 @@ pub fn compile_source(
         "C11" | "C" => {
             let src_file = work_dir.join("solution.c");
             let out_file = work_dir.join("solution.bin");
-            fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
+            fs::write(&src_file, source_code)
+                .map_err(|e| CompileFailure::InternalError(e.to_string()))?;
 
-            // Configured flags: -std=c11 -pipe -O2 -s -static -lm -x c -Wl,--stack,66060288
-            // Strip -Wl,--stack,66060288 on Linux ELF targets
             let output = Command::new("gcc")
                 .arg("-std=c11")
                 .arg("-pipe")
@@ -132,7 +154,7 @@ pub fn compile_source(
                 .arg("-o")
                 .arg(&out_file)
                 .output()
-                .map_err(|e| format!("gcc execution error: {}", e))?;
+                .map_err(|e| CompileFailure::InternalError(format!("gcc execution error: {}", e)))?;
 
             if output.status.success() {
                 Ok(CompiledArtifact {
@@ -143,35 +165,45 @@ pub fn compile_source(
                 })
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                Err(if stderr.is_empty() { "Compilation failed".into() } else { stderr })
+                Err(CompileFailure::CompileError(if stderr.is_empty() {
+                    "Compilation failed".into()
+                } else {
+                    stderr
+                }))
             }
         }
 
         // 3 & 4. Free Pascal (.pas / .pp)
-        "PAS" => compile_fpc("solution.pas", source_code, work_dir),
+        "PAS" | "PASCAL" => compile_fpc("solution.pas", source_code, work_dir),
         "PP" => compile_fpc("solution.pp", source_code, work_dir),
 
         // 5. PY3 (Python 3)
-        "PY3" | "PYTHON" | "PYTHON3" | "PYPY3" => {
+        "PY3" | "PYTHON" | "PY" | "PYTHON3" | "PYPY3" => {
             let src_file = work_dir.join("solution.py");
-            fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
+            fs::write(&src_file, source_code)
+                .map_err(|e| CompileFailure::InternalError(e.to_string()))?;
 
-            // Syntax pre-check via py_compile
             let check_output = Command::new("python3")
+                .arg("-B")
                 .arg("-m")
                 .arg("py_compile")
                 .arg(&src_file)
                 .output()
-                .map_err(|e| format!("python3 py_compile error: {}", e))?;
+                .map_err(|e| {
+                    CompileFailure::InternalError(format!("python3 py_compile error: {}", e))
+                })?;
 
             if !check_output.status.success() {
                 let stderr = String::from_utf8_lossy(&check_output.stderr).to_string();
-                return Err(format!("Python Syntax Error:\n{}", stderr));
+                return Err(CompileFailure::CompileError(format!(
+                    "Python Syntax Error:\n{}",
+                    stderr
+                )));
             }
 
             Ok(CompiledArtifact {
                 executable: "python3".to_string(),
-                args: vec![src_file.to_string_lossy().to_string()],
+                args: vec!["-B".to_string(), src_file.to_string_lossy().to_string()],
                 work_dir: work_dir.to_path_buf(),
                 is_interpreted: true,
             })
@@ -179,20 +211,24 @@ pub fn compile_source(
 
         // 6. JAVA (Java 21)
         "JAVA" | "JAVA21" => {
-            let src_file = work_dir.join("Solution.java");
-            fs::write(&src_file, source_code).map_err(|e| e.to_string())?;
+            let main_class = detect_java_class_name(source_code);
+            let src_file = work_dir.join(format!("{}.java", main_class));
+            fs::write(&src_file, source_code)
+                .map_err(|e| CompileFailure::InternalError(e.to_string()))?;
 
-            // Compilation with javac
             let compile_output = Command::new("javac")
                 .arg("-encoding")
                 .arg("UTF-8")
                 .arg(&src_file)
                 .output()
-                .map_err(|e| format!("javac execution error: {}", e))?;
+                .map_err(|e| CompileFailure::InternalError(format!("javac execution error: {}", e)))?;
 
             if !compile_output.status.success() {
                 let stderr = String::from_utf8_lossy(&compile_output.stderr).to_string();
-                return Err(format!("Java Compilation Error:\n{}", stderr));
+                return Err(CompileFailure::CompileError(format!(
+                    "Java Compilation Error:\n{}",
+                    stderr
+                )));
             }
 
             let max_heap_mb = (memory_limit_kb / 1024).max(64);
@@ -203,23 +239,16 @@ pub fn compile_source(
                     "-Xss64m".to_string(),
                     "-cp".to_string(),
                     work_dir.to_string_lossy().to_string(),
-                    "Solution".to_string(),
+                    main_class.to_string(),
                 ],
                 work_dir: work_dir.to_path_buf(),
                 is_interpreted: true,
             })
         }
 
-        _ => {
-            let src_file = work_dir.join("solution.sh");
-            fs::write(&src_file, format!("#!/bin/sh\n{}", source_code))
-                .map_err(|e| e.to_string())?;
-            Ok(CompiledArtifact {
-                executable: "/bin/sh".to_string(),
-                args: vec![src_file.to_string_lossy().to_string()],
-                work_dir: work_dir.to_path_buf(),
-                is_interpreted: true,
-            })
-        }
+        _ => Err(CompileFailure::InternalError(format!(
+            "Unsupported language: {}",
+            language
+        ))),
     }
 }

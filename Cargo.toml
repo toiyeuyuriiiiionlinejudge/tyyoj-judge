@@ -6,6 +6,14 @@ authors = ["nmkdeveloper <nguyenminhkhoi.nmk.dev@gmail.com>", "toiyeuyuriiiii <t
 license = "AGPL-3.0"
 description = "High-performance sandboxed competitive programming judge daemon for TYYOJ."
 
+[[bin]]
+name = "tyyoj-judge"
+path = "src/main.rs"
+
+[[bin]]
+name = "tyyoj-ide-runner"
+path = "src/ide_runner_main.rs"
+
 [dependencies]
 tokio = { version = "1.43.0", features = ["full"] }
 serde = { version = "1.0.218", features = ["derive"] }
