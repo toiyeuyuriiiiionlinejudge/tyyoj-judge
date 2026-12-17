@@ -869,16 +869,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bridge_port = std::env::var("TYYOJ_BRIDGE_PORT").unwrap_or_else(|_| "9999".into());
     let bridge_addr = format!("{}:{}", bridge_host, bridge_port);
     let judge_name = std::env::var("TYYOJ_JUDGE_NAME").unwrap_or_else(|_| "tyyoj-judge-1".into());
-    let primary_key = std::env::var("TYYOJ_BRIDGE_AUTH_KEY").ok();
+    let primary_key = std::env::var("TYYOJ_BRIDGE_AUTH_KEY")
+        .or_else(|_| std::env::var("TYYOJ_JUDGE_KEY"))
+        .ok();
     let fallback_key = std::env::var("BRIDGE_HMAC_SECRET").ok();
     let judge_key =
         resolve_bridge_auth_key(is_prod, primary_key.as_deref(), fallback_key.as_deref())?;
+    let judge_concurrency: usize = std::env::var("TYYOJ_JUDGE_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, 32))
+        .unwrap_or(2);
 
     info!(
-        "Starting TYYOJ Judge Daemon [{}] connecting to {} (problems_dir={})",
+        "Starting TYYOJ Judge Daemon [{}] connecting to {} (problems_dir={}, concurrency={})",
         judge_name,
         bridge_addr,
-        problems_root().display()
+        problems_root().display(),
+        judge_concurrency
     );
 
     // Observe shutdown at idle boundaries, never halfway through a verdict.
