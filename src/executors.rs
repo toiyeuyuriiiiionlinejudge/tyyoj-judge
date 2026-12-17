@@ -1,9 +1,26 @@
 //! Language compilation and runtime invocation builders for the TYYOJ judge
-//! daemon (`CPP14`/`20`/`23`, `C11`, `PAS`/`PP`, `PY3`, `JAVA21`).
+//! daemon (`CPP14`/`cpp_themis`/`17`/`20`/`23`, `C11`, `PAS`/`PP`, `PY3`, `JAVA21`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Stack size reservation (`63 MiB`) applied to `cpp_themis` and sandbox child execution.
+pub const THEMIS_STACK_BYTES: u64 = 66_060_288;
+
+/// Compiler/runtime keys supported natively by `tyyoj-judge` and `tyyoj-ide-runner`.
+pub const SUPPORTED_LANGUAGES: &[&str] = &[
+    "CPP14",
+    "cpp_themis",
+    "CPP17",
+    "CPP20",
+    "CPP23",
+    "C11",
+    "PAS",
+    "PP",
+    "PY3",
+    "JAVA",
+];
 
 /// Compiled binary or interpreter command ready for sandbox execution.
 pub struct CompiledArtifact {
@@ -79,6 +96,56 @@ fn compile_fpc(
     }
 }
 
+/// Compiles a C++ source file with the specified `-std=...` flag, optional extra flags,
+/// `-x c++` right before the input path, and `-lm` placed after objects for static linking.
+fn compile_cpp_with_flags(
+    std_flag: &str,
+    extra_flags: &[&str],
+    source_code: &str,
+    work_dir: &Path,
+) -> Result<CompiledArtifact, CompileFailure> {
+    let src_file = work_dir.join("solution.cpp");
+    let out_file = work_dir.join("solution.bin");
+    fs::write(&src_file, source_code).map_err(|e| CompileFailure::InternalError(e.to_string()))?;
+
+    let mut cmd = Command::new("g++");
+    cmd.arg(std_flag)
+        .arg("-pipe")
+        .arg("-O2")
+        .arg("-s")
+        .arg("-static");
+    for flag in extra_flags {
+        cmd.arg(flag);
+    }
+    // Keep `-x c++` directly before `<source_file>` and `-lm` at the end for GNU ld static archives.
+    cmd.arg("-x")
+        .arg("c++")
+        .arg(&src_file)
+        .arg("-o")
+        .arg(&out_file)
+        .arg("-lm");
+
+    let output = cmd
+        .output()
+        .map_err(|e| CompileFailure::InternalError(format!("g++ execution error: {}", e)))?;
+
+    if output.status.success() {
+        Ok(CompiledArtifact {
+            executable: out_file.to_string_lossy().to_string(),
+            args: Vec::new(),
+            work_dir: work_dir.to_path_buf(),
+            is_interpreted: false,
+        })
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        Err(CompileFailure::CompileError(if stderr.is_empty() {
+            "Compilation failed".into()
+        } else {
+            stderr
+        }))
+    }
+}
+
 /// Compiles source code and classifies toolchain/OS errors separately from syntax `CE`.
 pub fn compile_source_detailed(
     language: &str,
@@ -88,53 +155,19 @@ pub fn compile_source_detailed(
 ) -> Result<CompiledArtifact, CompileFailure> {
     let lang = language.to_uppercase();
     match lang.as_str() {
-        // 1. CPP (C++14/17/20/23)
-        "CPP14" | "CPP17" | "CPP" | "CPP20" | "CPP23" | "C++" => {
-            let src_file = work_dir.join("solution.cpp");
-            let out_file = work_dir.join("solution.bin");
-            fs::write(&src_file, source_code)
-                .map_err(|e| CompileFailure::InternalError(e.to_string()))?;
+        // 1. C++ Themis (C++14 static build with -DTHEMIS and 63 MiB ELF stack header)
+        "CPP_THEMIS" | "C++_THEMIS" | "THEMIS" => compile_cpp_with_flags(
+            "-std=c++14",
+            &["-DTHEMIS", "-Wl,-z,stack-size=66060288"],
+            source_code,
+            work_dir,
+        ),
 
-            let mut cmd = Command::new("g++");
-            if lang == "CPP14" || lang == "CPP" || lang == "C++" {
-                cmd.arg("-std=c++14");
-            } else if lang == "CPP17" {
-                cmd.arg("-std=c++17");
-            } else if lang == "CPP20" {
-                cmd.arg("-std=c++20");
-            } else {
-                cmd.arg("-std=c++23");
-            }
-
-            cmd.arg("-pipe")
-                .arg("-O2")
-                .arg("-s")
-                .arg("-static")
-                .arg("-lm")
-                .arg(&src_file)
-                .arg("-o")
-                .arg(&out_file);
-
-            let output = cmd.output().map_err(|e| {
-                CompileFailure::InternalError(format!("g++ execution error: {}", e))
-            })?;
-
-            if output.status.success() {
-                Ok(CompiledArtifact {
-                    executable: out_file.to_string_lossy().to_string(),
-                    args: Vec::new(),
-                    work_dir: work_dir.to_path_buf(),
-                    is_interpreted: false,
-                })
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                Err(CompileFailure::CompileError(if stderr.is_empty() {
-                    "Compilation failed".into()
-                } else {
-                    stderr
-                }))
-            }
-        }
+        // 2. Standard C++14/17/20/23
+        "CPP14" | "CPP" | "C++" => compile_cpp_with_flags("-std=c++14", &[], source_code, work_dir),
+        "CPP17" => compile_cpp_with_flags("-std=c++17", &[], source_code, work_dir),
+        "CPP20" => compile_cpp_with_flags("-std=c++20", &[], source_code, work_dir),
+        "CPP23" => compile_cpp_with_flags("-std=c++23", &[], source_code, work_dir),
 
         // 2. C11 (C11)
         "C11" | "C" => {
@@ -416,5 +449,66 @@ pub fn compile_checker_file(
                 combined
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::{ResourceLimits, execute_sandboxed};
+    use tyyoj_shared::verdict::Verdict;
+
+    #[test]
+    fn cpp_themis_compiles_static_cmath_themis_macro_and_deep_stack_in_sandbox() {
+        let dir = std::env::temp_dir().join(format!(
+            "tyyoj_cpp_themis_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create test work dir");
+
+        let code = r#"
+#include <cmath>
+#include <iostream>
+
+#ifndef THEMIS
+#error "THEMIS macro must be defined for cpp_themis"
+#endif
+
+long long recurse_stack(int depth) {
+    volatile char frame[4096];
+    frame[0] = static_cast<char>(depth & 1);
+    if (depth <= 0) {
+        return frame[0];
+    }
+    return frame[0] + recurse_stack(depth - 1);
+}
+
+int main() {
+    // Allocate > 16 MiB across stack frames (4500 * 4 KiB ~ 18 MiB) beyond default 8 MiB limit.
+    long long rec_sum = recurse_stack(4500);
+    double calc = std::sqrt(144.0) + std::pow(2.0, 10.0) + std::sin(0.0) + std::log(1.0);
+    std::cout << __cplusplus << " " << static_cast<long long>(calc) << " " << rec_sum << "\n";
+    return 0;
+}
+"#;
+
+        let artifact = compile_source_detailed("cpp_themis", code, &dir, 262_144)
+            .expect("cpp_themis should compile statically");
+        let limits = ResourceLimits {
+            time_limit_ms: 4000,
+            memory_limit_kb: 262_144,
+            output_limit_bytes: 1024 * 1024,
+            ..Default::default()
+        };
+        let res = execute_sandboxed(&artifact, "", &limits);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(res.verdict, Verdict::AC, "stderr: {}", res.stderr);
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout.trim(), "201402 1036 2250");
     }
 }

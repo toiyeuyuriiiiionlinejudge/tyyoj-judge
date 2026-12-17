@@ -99,6 +99,17 @@ fn sample_proc_memory(pid: u32) -> (u64, u64) {
     (vm_hwm, vm_peak)
 }
 
+/// Returns `RLIMIT_STACK` capped at `66_060_288` bytes (~63 MiB) and safely
+/// bounded by `memory_limit_kb` when the configured problem/IDE limit is smaller.
+pub fn compute_sandbox_stack_limit_bytes(memory_limit_kb: u64) -> u64 {
+    let mem_bytes = memory_limit_kb.saturating_mul(1024);
+    if mem_bytes > 0 {
+        crate::executors::THEMIS_STACK_BYTES.min(mem_bytes)
+    } else {
+        crate::executors::THEMIS_STACK_BYTES
+    }
+}
+
 /// Validates an optional File I/O name as a single safe filename inside `work_dir`.
 fn safe_local_io_name(raw: &Option<String>) -> Option<String> {
     raw.as_deref()
@@ -172,6 +183,8 @@ pub fn execute_sandboxed(
     let unshare_net = limits.unshare_network;
     let preserve_raw = limits.preserve_raw_output;
 
+    let stack_bytes = compute_sandbox_stack_limit_bytes(memory_limit_kb);
+
     // Configure kernel resource limits in the child before exec
     // SAFETY: Called post-fork in the child process; executes only async-signal-safe
     // POSIX `setrlimit`, `setpgid`, and optional `unshare` calls on initialized stack structs.
@@ -181,10 +194,10 @@ pub fn execute_sandboxed(
                 let _ = libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET);
             }
 
-            // Stack size limit: 63 MiB (66,060,288 bytes) to match compiler stack flags
+            // Stack size limit: 63 MiB (66,060,288 bytes), clamped to tight memory bounds.
             let stack_limit = libc::rlimit {
-                rlim_cur: 66060288,
-                rlim_max: 66060288,
+                rlim_cur: stack_bytes,
+                rlim_max: stack_bytes,
             };
             libc::setrlimit(libc::RLIMIT_STACK, &stack_limit);
 
@@ -537,5 +550,17 @@ pub fn execute_sandboxed(
         exit_code: 0,
         stdout: stdout_str,
         stderr: stderr_str,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_sandbox_stack_limit_bytes;
+
+    #[test]
+    fn clamps_stack_limit_to_63mib_or_smaller_memory_limit() {
+        assert_eq!(compute_sandbox_stack_limit_bytes(262_144), 66_060_288);
+        assert_eq!(compute_sandbox_stack_limit_bytes(32_768), 33_554_432);
+        assert_eq!(compute_sandbox_stack_limit_bytes(0), 66_060_288);
     }
 }

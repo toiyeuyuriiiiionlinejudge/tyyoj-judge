@@ -583,7 +583,8 @@ async fn handle_client(
         let payload = serde_json::json!({
             "status": "ok",
             "service": "tyyoj-ide-runner",
-            "work_root_ready": work_root.is_dir()
+            "work_root_ready": work_root.is_dir(),
+            "supported_languages": executors::SUPPORTED_LANGUAGES
         })
         .to_string();
         let _ = write_http_response(&mut stream, 200, "OK", &payload).await;
@@ -854,6 +855,23 @@ mod tests {
         assert_eq!(ce_res.status, "CE");
         assert_ne!(ce_res.exit_code, 0);
         assert!(!ce_res.compile_output.is_empty());
+
+        let themis_res = execute_run_blocking(
+            RunnerRunRequest {
+                language: "cpp_themis".to_string(),
+                code: "#include <cmath>\n#include <iostream>\nint main(){\n#ifndef THEMIS\nreturn 2;\n#endif\nstd::cout << __cplusplus << \" \" << (int)std::sqrt(81.0) << \"\\n\";\n}\n"
+                    .to_string(),
+                time_limit_ms: Some(3000),
+                memory_limit_mb: Some(128),
+                input: Some(String::new()),
+                tests: None,
+            },
+            std::env::temp_dir().join("tyyoj_ide_runner_themis_unit_test"),
+            true,
+        );
+        assert_eq!(themis_res.status, "OK", "stderr: {} compile: {}", themis_res.stderr, themis_res.compile_output);
+        assert_eq!(themis_res.stdout.trim(), "201402 9");
+        assert_eq!(themis_res.exit_code, 0);
     }
 
     #[test]

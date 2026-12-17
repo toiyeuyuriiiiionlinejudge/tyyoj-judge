@@ -925,6 +925,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     name: judge_name.clone(),
                     key: judge_key.clone(),
                     problems: known_problems,
+                    supported_languages: executors::SUPPORTED_LANGUAGES
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
                 };
 
                 match encode_packet(&handshake) {
