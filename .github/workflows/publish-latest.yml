@@ -95,7 +95,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build & Push ghcr.io/${{ env.ORG_LOWER }}/tyyoj-judge:latest
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: tyyoj-judge/Dockerfile.judge.runtime
@@ -110,7 +110,7 @@ jobs:
             org.opencontainers.image.licenses=AGPL-3.0
 
       - name: Build & Push ghcr.io/${{ env.ORG_LOWER }}/tyyoj-ide-runner:latest
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: tyyoj-judge/Dockerfile.ide-runner.runtime
